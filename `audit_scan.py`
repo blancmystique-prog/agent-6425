@@ -1,0 +1,88 @@
+```python
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from groq import Groq
+
+DB_PATH = "audit.db"
+
+
+def init_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS audit_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            target_path TEXT NOT NULL,
+            summary_json TEXT NOT NULL,
+            sha256_seal TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    return conn
+
+
+def collect_metadata(target_dir: Path) -> list[dict]:
+    items = []
+    for root, _, files in os.walk(target_dir):
+        for name in files[:100]:
+            p = Path(root) / name
+            try:
+                stat = p.stat()
+                items.append(
+                    {
+                        "relative_path": str(p.relative_to(target_dir)),
+                        "extension": p.suffix.lower(),
+                        "size_bytes": stat.st_size,
+                    }
+                )
+            except OSError:
+                continue
+    return items
+
+
+def analyze_with_groq(metadata: list[dict]) -> dict:
+    client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
+    prompt = (
+        "You are Agent 6425, a local-first digital hygiene and Law 25 privacy auditor. "
+        "Analyze the following file metadata list (no raw content is shared) and return a JSON object "
+        "with keys: 'risk_level' (low|medium|high), 'findings' (list of strings), and 'recommended_actions' (list of 3 concise rules).\n\n"
+        f"Metadata:\n{json.dumps(metadata, indent=2)}"
+    )
+    response = client.chat.completions.create(
+        model="llama-3.3-70b-versatile",
+        messages=[{"role": "user", "content": prompt}],
+        response_format={"type": "json_object"},
+        temperature=0.1,
+    )
+    return json.loads(response.choices[0].message.content)
+
+
+def main() -> None:
+    target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
+    metadata = collect_metadata(target)
+    report = analyze_with_groq(metadata)
+
+    canonical = json.dumps(report, sort_keys=True)
+    seal = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    ts = datetime.now(timezone.utc).isoformat()
+
+    conn = init_db()
+    conn.execute(
+        "INSERT INTO audit_runs (timestamp, target_path, summary_json, sha256_seal) VALUES (?, ?, ?, ?)",
+        (ts, str(target.resolve()), canonical, seal),
+    )
+    conn.commit()
+    conn.close()
+
+    print(json.dumps({"timestamp": ts, "sha256_seal": seal, "report": report}, indent=2))
+
+
+if __name__ == "__main__":
+    main()
